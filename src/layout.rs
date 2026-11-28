@@ -40,9 +40,11 @@ where
         if is_blank {
             line.extend(iter::repeat(' ').take(width));
         } else {
-            let max_len = line.len() + width;
+            let start = line.len();
             write!(&mut line, "{label:width$}").unwrap();
-            line.truncate(max_len);
+            if let Some((offset, _)) = line[start..].char_indices().nth(width) {
+                line.truncate(start + offset);
+            }
         }
         was_blank = is_blank;
     }
@@ -50,4 +52,25 @@ where
         line.push('|');
     }
     line
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_format_row_ascii() {
+        assert_eq!(
+            format_row(&[5, 5, 7], ["Esc", "Backspace", "A"]),
+            "|Esc |Back|A     |"
+        );
+    }
+
+    #[test]
+    fn test_format_row_utf8_no_panic() {
+        assert_eq!(
+            format_row(&[5, 5], ["無変換キー", "変換"]),
+            "|無変換キ|変換  |"
+        );
+    }
 }
