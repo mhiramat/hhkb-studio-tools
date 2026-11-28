@@ -88,17 +88,20 @@ fn run_info(args: &InfoArgs) -> anyhow::Result<()> {
         }
     } else {
         let message = get_simple(&mut dev, GET_PRODUCT_NAME)?;
-        println!("Product name: {}", truncate_nul_str(&message[3..]));
+        println!("Product name: {}", sanitize_device_str(&message[3..]));
         let message = get_simple(&mut dev, GET_MODEL_NAME)?;
-        println!("Model name: {}", truncate_nul_str(&message[3..]));
+        println!("Model name: {}", sanitize_device_str(&message[3..]));
         let message = get_simple(&mut dev, GET_SERIAL_NUMBER)?;
-        println!("Serial number: {}", truncate_nul_str(&message[3..]));
+        println!("Serial number: {}", sanitize_device_str(&message[3..]));
         let message = get_simple(&mut dev, GET_KEYBOARD_LAYOUT)?;
-        println!("Keyboard layout: {}", truncate_nul_str(&message[3..]));
+        println!("Keyboard layout: {}", sanitize_device_str(&message[3..]));
         let message = get_simple(&mut dev, GET_BOOT_LOADER_VERSION)?;
-        println!("Boot loader version?: {}", truncate_nul_str(&message[3..]));
+        println!(
+            "Boot loader version?: {}",
+            sanitize_device_str(&message[3..])
+        );
         let message = get_simple(&mut dev, GET_FIRMWARE_VERSION)?;
-        println!("Firmware version: {}", truncate_nul_str(&message[3..]));
+        println!("Firmware version: {}", sanitize_device_str(&message[3..]));
 
         let message = get_simple(&mut dev, GET_DIPSW)?;
         println!("DIP Sw: {:06b}", pack_dipsw(&message[3..9]));
@@ -459,6 +462,19 @@ fn truncate_nul_str(data: &[u8]) -> &BStr {
     }
 }
 
+fn sanitize_device_str(data: &[u8]) -> String {
+    let raw = truncate_nul_str(data);
+    let mut sanitized = String::with_capacity(raw.len());
+    for c in String::from_utf8_lossy(raw.as_ref()).chars() {
+        if c.is_control() {
+            sanitized.extend(c.escape_default());
+        } else {
+            sanitized.push(c);
+        }
+    }
+    sanitized
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::VecDeque;
@@ -587,5 +603,19 @@ HID_NAME=PFU Limited HHKB-Hybrid
         })
         .unwrap_err();
         assert_eq!(err.to_string(), "primary failure");
+    }
+
+    #[test]
+    fn test_sanitize_device_str() {
+        assert_eq!(sanitize_device_str(b"HHKB-Studio\0extra"), "HHKB-Studio");
+        assert_eq!(
+            sanitize_device_str(b"HHKB\x1b[31mRed\r\n\0"),
+            r"HHKB\u{1b}[31mRed\r\n"
+        );
+        // C1 control CSI (U+009B) is also escaped.
+        assert_eq!(
+            sanitize_device_str("HHKB\u{009b}2J".as_bytes()),
+            r"HHKB\u{9b}2J"
+        );
     }
 }
