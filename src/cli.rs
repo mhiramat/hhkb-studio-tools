@@ -21,6 +21,7 @@ use crate::{keymap, layout, scancode};
 const PFU_VENDOR_ID: u16 = 0x04fe;
 const HHKB_STUDIO_NAME_PREFIX: &str = "HHKB-Studio";
 const PROFILE_COUNT: u16 = 4;
+const MAX_PROFILE_INPUT_LEN: usize = 1024 * 1024;
 
 const GET_PRODUCT_NAME: u16 = 0x1001;
 const GET_KEYBOARD_LAYOUT: u16 = 0x1002;
@@ -213,12 +214,13 @@ fn run_show_profile(args: &ShowProfileArgs) -> anyhow::Result<()> {
 }
 
 fn read_profile_data(maybe_path: Option<&Path>) -> anyhow::Result<Vec<u8>> {
-    let data = if let Some(path) = &maybe_path {
-        fs::read(path).with_context(|| format!("failed to read {}", path.display()))?
+    let data = if let Some(path) = maybe_path {
+        let file =
+            File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
+        read_bounded(file, MAX_PROFILE_INPUT_LEN)
+            .with_context(|| format!("failed to read {}", path.display()))?
     } else {
-        let mut buf = Vec::with_capacity(PROFILE_DATA_LEN);
-        io::stdin().read_to_end(&mut buf)?;
-        buf
+        read_bounded(io::stdin(), MAX_PROFILE_INPUT_LEN)?
     };
     if data.contains(&b'\0') {
         anyhow::ensure!(
@@ -230,6 +232,20 @@ fn read_profile_data(maybe_path: Option<&Path>) -> anyhow::Result<Vec<u8>> {
         let serialized = str::from_utf8(&data).context("invalid profile text")?;
         keymap::parse_toml_string(serialized)
     }
+}
+
+fn read_bounded<R: Read>(reader: R, max_len: usize) -> anyhow::Result<Vec<u8>> {
+    let mut buf = Vec::with_capacity(cmp::min(PROFILE_DATA_LEN, max_len));
+    let limit = u64::try_from(max_len)
+        .ok()
+        .and_then(|n| n.checked_add(1))
+        .unwrap_or(u64::MAX);
+    reader.take(limit).read_to_end(&mut buf)?;
+    anyhow::ensure!(
+        buf.len() <= max_len,
+        "profile input exceeds maximum allowed size ({max_len} bytes)"
+    );
+    Ok(buf)
 }
 
 fn maybe_switch_profile<D: Read + Write, O>(
@@ -617,5 +633,14 @@ HID_NAME=PFU Limited HHKB-Hybrid
             sanitize_device_str("HHKB\u{009b}2J".as_bytes()),
             r"HHKB\u{9b}2J"
         );
+    }
+
+    #[test]
+    fn test_read_bounded() {
+        let exact = vec![b'a'; 16];
+        assert_eq!(read_bounded(io::Cursor::new(&exact), 16).unwrap(), exact);
+
+        let oversized = vec![b'a'; 17];
+        assert!(read_bounded(io::Cursor::new(&oversized), 16).is_err());
     }
 }
