@@ -1,5 +1,11 @@
+#[cfg(target_os = "linux")]
+use std::ffi::OsStr;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
+#[cfg(unix)]
+use std::os::unix::fs::FileTypeExt as _;
+#[cfg(target_os = "linux")]
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::{cmp, fs, io, str};
 
@@ -10,6 +16,11 @@ use tracing_subscriber::prelude::*;
 
 use crate::keymap::{LAYER_DATA_LEN, PROFILE_DATA_LEN};
 use crate::{keymap, layout, scancode};
+
+#[cfg(any(target_os = "linux", test))]
+const PFU_VENDOR_ID: u16 = 0x04fe;
+const HHKB_STUDIO_NAME_PREFIX: &str = "HHKB-Studio";
+const PROFILE_COUNT: u16 = 4;
 
 const GET_PRODUCT_NAME: u16 = 0x1001;
 const GET_KEYBOARD_LAYOUT: u16 = 0x1002;
@@ -115,6 +126,9 @@ struct ReadProfileArgs {
 
 fn run_read_profile(args: &ReadProfileArgs) -> anyhow::Result<()> {
     let mut dev = open_device(&args.connection)?;
+    if args.index.is_some() {
+        verify_product_name(&mut dev)?;
+    }
     let data = maybe_switch_profile(&mut dev, args.index, |dev| {
         read_data(dev, 0, PROFILE_DATA_LEN.try_into().unwrap())
     })?;
@@ -148,6 +162,7 @@ struct WriteProfileArgs {
 fn run_write_profile(args: &WriteProfileArgs) -> anyhow::Result<()> {
     let data = read_profile_data(args.input.as_deref())?;
     let mut dev = open_device(&args.connection)?;
+    verify_product_name(&mut dev)?;
     maybe_switch_profile(&mut dev, args.index, |dev| write_data(dev, 0, &data))?;
     Ok(())
 }
@@ -221,6 +236,12 @@ fn maybe_switch_profile<D: Read + Write, O>(
 ) -> io::Result<O> {
     let old_profile_index = if let Some(index) = profile_index {
         let old_index = get_current_profile(dev)?;
+        if old_index >= PROFILE_COUNT {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unexpected current profile index: {old_index}"),
+            ));
+        }
         set_current_profile(dev, index)?;
         Some(old_index)
     } else {
@@ -228,17 +249,125 @@ fn maybe_switch_profile<D: Read + Write, O>(
     };
     let res = f(dev);
     if let Some(index) = old_profile_index {
-        set_current_profile(dev, index)?;
+        if let Err(restore_err) = set_current_profile(dev, index) {
+            if res.is_ok() {
+                return Err(restore_err);
+            }
+            tracing::warn!(%restore_err, index, "failed to restore previous profile");
+        }
     }
     res
 }
 
 fn open_device(args: &ConnectionArgs) -> anyhow::Result<File> {
-    OpenOptions::new()
+    let file = OpenOptions::new()
         .read(true)
         .write(true)
         .open(&args.device)
-        .with_context(|| format!("failed to open device {}", args.device.display()))
+        .with_context(|| format!("failed to open device {}", args.device.display()))?;
+    verify_device_file(&file, &args.device)?;
+    Ok(file)
+}
+
+fn verify_device_file(file: &File, path: &Path) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    {
+        let metadata = file
+            .metadata()
+            .with_context(|| format!("failed to stat device {}", path.display()))?;
+        anyhow::ensure!(
+            metadata.file_type().is_char_device(),
+            "device {} is not a character device",
+            path.display()
+        );
+
+        #[cfg(target_os = "linux")]
+        {
+            let (major, minor) = linux_major_minor(metadata.rdev());
+            let sys_dir = PathBuf::from(format!("/sys/dev/char/{major}:{minor}"));
+            if sys_dir.exists() {
+                let subsystem = fs::read_link(sys_dir.join("subsystem")).with_context(|| {
+                    format!("failed to inspect sysfs subsystem for {}", path.display())
+                })?;
+                anyhow::ensure!(
+                    subsystem.file_name() == Some(OsStr::new("hidraw")),
+                    "device {} is not a hidraw device",
+                    path.display()
+                );
+                let uevent_path = sys_dir.join("device/uevent");
+                let uevent = fs::read_to_string(&uevent_path).with_context(|| {
+                    format!(
+                        "failed to read {} for {}",
+                        uevent_path.display(),
+                        path.display()
+                    )
+                })?;
+                validate_hidraw_uevent(&uevent).with_context(|| {
+                    format!(
+                        "refusing to communicate with non-HHKB-Studio device {}",
+                        path.display()
+                    )
+                })?;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (file, path);
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn linux_major_minor(rdev: u64) -> (u64, u64) {
+    let major = ((rdev >> 8) & 0xfff) | ((rdev >> 32) & 0xffff_f000);
+    let minor = (rdev & 0xff) | ((rdev >> 12) & 0xffff_ff00);
+    (major, minor)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn validate_hidraw_uevent(uevent: &str) -> anyhow::Result<()> {
+    let mut hid_id = None;
+    let mut hid_name = None;
+    for line in uevent.lines() {
+        if let Some(value) = line.strip_prefix("HID_ID=") {
+            hid_id = Some(value);
+        } else if let Some(value) = line.strip_prefix("HID_NAME=") {
+            hid_name = Some(value);
+        }
+    }
+
+    let hid_id = hid_id.ok_or_else(|| anyhow::anyhow!("missing HID_ID in sysfs uevent"))?;
+    let vendor_str = hid_id
+        .split(':')
+        .nth(1)
+        .ok_or_else(|| anyhow::anyhow!("malformed HID_ID: {:?}", hid_id))?;
+    let vendor_id = u32::from_str_radix(vendor_str, 16)
+        .with_context(|| format!("invalid vendor ID in HID_ID: {:?}", hid_id))?;
+    anyhow::ensure!(
+        vendor_id == u32::from(PFU_VENDOR_ID),
+        "unexpected HID vendor ID 0x{vendor_id:04x} (expected PFU 0x{PFU_VENDOR_ID:04x}, HID_NAME={:?})",
+        hid_name.unwrap_or("")
+    );
+
+    let hid_name = hid_name.ok_or_else(|| anyhow::anyhow!("missing HID_NAME in sysfs uevent"))?;
+    anyhow::ensure!(
+        hid_name.contains(HHKB_STUDIO_NAME_PREFIX),
+        "unexpected HID_NAME {:?} (expected to contain {:?})",
+        hid_name,
+        HHKB_STUDIO_NAME_PREFIX
+    );
+
+    Ok(())
+}
+
+fn verify_product_name<D: Read + Write>(dev: &mut D) -> anyhow::Result<()> {
+    let message = get_simple(dev, GET_PRODUCT_NAME)?;
+    let product_name = truncate_nul_str(&message[3..]);
+    anyhow::ensure!(
+        product_name.starts_with(HHKB_STUDIO_NAME_PREFIX.as_bytes()),
+        "unexpected device product name: {:?}",
+        product_name
+    );
+    Ok(())
 }
 
 #[tracing::instrument(skip(dev))]
@@ -327,5 +456,136 @@ fn truncate_nul_str(data: &[u8]) -> &BStr {
         BStr::new(&data[..p])
     } else {
         BStr::new(data)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+
+    use super::*;
+
+    struct MockDevice {
+        responses: VecDeque<[u8; 32]>,
+        written: Vec<[u8; 32]>,
+    }
+
+    impl MockDevice {
+        fn new(responses: Vec<[u8; 32]>) -> Self {
+            Self {
+                responses: responses.into(),
+                written: Vec::new(),
+            }
+        }
+    }
+
+    impl Read for MockDevice {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let Some(resp) = self.responses.pop_front() else {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "no more mock responses",
+                ));
+            };
+            let n = cmp::min(buf.len(), resp.len());
+            buf[..n].copy_from_slice(&resp[..n]);
+            Ok(n)
+        }
+    }
+
+    impl Write for MockDevice {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let mut packet = [0; 32];
+            let n = cmp::min(buf.len(), packet.len());
+            packet[..n].copy_from_slice(&buf[..n]);
+            self.written.push(packet);
+            Ok(n)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn test_linux_major_minor() {
+        assert_eq!(linux_major_minor(0x0103), (1, 3));
+        assert_eq!(linux_major_minor(0xf002), (240, 2));
+        let encoded = ((0x1234_u64 & 0xfff) << 8)
+            | ((0x1234_u64 & !0xfff) << 32)
+            | (0x12345_u64 & 0xff)
+            | ((0x12345_u64 & !0xff) << 12);
+        assert_eq!(linux_major_minor(encoded), (0x1234, 0x12345));
+    }
+
+    #[test]
+    fn test_validate_hidraw_uevent_accepts_hhkb_studio() {
+        let bt_uevent = "\
+DRIVER=hid-generic
+HID_ID=0005:000004FE:00000015
+HID_NAME=HHKB-Studio2
+";
+        assert!(validate_hidraw_uevent(bt_uevent).is_ok());
+
+        let usb_uevent = "\
+DRIVER=hid-generic
+HID_ID=0003:000004FE:00000016
+HID_NAME=PFU Limited HHKB-Studio
+";
+        assert!(validate_hidraw_uevent(usb_uevent).is_ok());
+    }
+
+    #[test]
+    fn test_validate_hidraw_uevent_rejects_other_devices() {
+        let touchpad_uevent = "\
+DRIVER=hid-multitouch
+HID_ID=0018:000006CB:000076AF
+HID_NAME=DELL08AF:00 06CB:76AF Touchpad
+";
+        assert!(validate_hidraw_uevent(touchpad_uevent).is_err());
+
+        let other_pfu_uevent = "\
+DRIVER=hid-generic
+HID_ID=0003:000004FE:00000021
+HID_NAME=PFU Limited HHKB-Hybrid
+";
+        assert!(validate_hidraw_uevent(other_pfu_uevent).is_err());
+    }
+
+    #[test]
+    fn test_verify_product_name() {
+        let mut resp = [0; 32];
+        resp[3..14].copy_from_slice(b"HHKB-Studio");
+        let mut dev = MockDevice::new(vec![resp]);
+        assert!(verify_product_name(&mut dev).is_ok());
+
+        let mut bad_resp = [0; 32];
+        bad_resp[3..11].copy_from_slice(b"OtherKbd");
+        let mut bad_dev = MockDevice::new(vec![bad_resp]);
+        assert!(verify_product_name(&mut bad_dev).is_err());
+    }
+
+    #[test]
+    fn test_maybe_switch_profile_rejects_invalid_old_index() {
+        let mut resp = [0; 32];
+        resp[3..5].copy_from_slice(&99_u16.to_be_bytes());
+        let mut dev = MockDevice::new(vec![resp]);
+        let err = maybe_switch_profile(&mut dev, Some(1), |_| Ok(())).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(dev.written.len(), 1); // only get_current_profile, no set
+    }
+
+    #[test]
+    fn test_maybe_switch_profile_preserves_primary_error() {
+        let mut current_resp = [0; 32];
+        current_resp[3..5].copy_from_slice(&0_u16.to_be_bytes());
+        // Enough responses for get_current_profile (1) and initial set_current_profile (2),
+        // but NOT for restore set_current_profile so restore fails with UnexpectedEof.
+        let mut dev = MockDevice::new(vec![current_resp, [0; 32], [0; 32]]);
+        let err = maybe_switch_profile(&mut dev, Some(2), |_| {
+            Err::<(), _>(io::Error::new(io::ErrorKind::Other, "primary failure"))
+        })
+        .unwrap_err();
+        assert_eq!(err.to_string(), "primary failure");
     }
 }
