@@ -16,7 +16,7 @@
         };
       in {
         # Build dependencies for rust
-        packages = rec {
+        packages = {
           default = pkgs.rustPlatform.buildRustPackage {
             pname = "hhkb-studio-tools";
             version = "0.1.0";
@@ -43,27 +43,27 @@
               mainProgram = "hhkb-studio-tools";
             };
           };
-          # Alias to reference it with hhhkb-studio-tools instead of default
+          # Alias to reference it with hhkb-studio-tools instead of default
           hhkb-studio-tools = self.packages.${system}.default;
+        };
 
-          # Execute with `nix run github:yuja/hhkb-studio-tools`
-          apps = {
-            default = {
-              type = "app";
-              program = "${self.packages.${system}.default}/bin/hhkb-studio-tools";
-            };
+        # Execute with `nix run github:yuja/hhkb-studio-tools`
+        apps = {
+          default = {
+            type = "app";
+            program = "${self.packages.${system}.default}/bin/hhkb-studio-tools";
           };
+        };
 
-          # Devtools for nix develop
-          devShells.default = pkgs.mkShell {
-            buildInputs = with pkgs; [
-              rustc
-              cargo
-              rust-analyzer
-              rustfmt
-              clippy
-            ];
-          };
+        # Devtools for nix develop
+        devShells.default = pkgs.mkShell {
+          buildInputs = with pkgs; [
+            rustc
+            cargo
+            rust-analyzer
+            rustfmt
+            clippy
+          ];
         };
       }
     );
