@@ -428,14 +428,26 @@ const MAX_DATA_CHUNK_LEN: u16 = 26; // or 28?
 // TODO: Is this a generic function or specific to the profile data?
 #[tracing::instrument(skip(dev))]
 fn read_data<D: Read + Write>(dev: &mut D, start: u16, len: u16) -> io::Result<Vec<u8>> {
+    if len > 0 && start.checked_add(len - 1).is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "read range overflows u16 address space",
+        ));
+    }
     let mut data = Vec::with_capacity(len.into());
     for offset in (0..len).step_by(MAX_DATA_CHUNK_LEN.into()) {
+        let addr = start.checked_add(offset).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "read offset overflows u16 address space",
+            )
+        })?;
         let n: u8 = cmp::min(MAX_DATA_CHUNK_LEN, len - offset)
             .try_into()
             .unwrap();
         let mut message = [0; 32];
         message[0] = 0x12;
-        message[1..3].copy_from_slice(&(start + offset).to_be_bytes());
+        message[1..3].copy_from_slice(&addr.to_be_bytes());
         message[3] = n;
         tracing::trace!(?message, "write");
         dev.write_all(&message)?;
@@ -449,11 +461,39 @@ fn read_data<D: Read + Write>(dev: &mut D, start: u16, len: u16) -> io::Result<V
 // TODO: Is this a generic function or specific to the profile data?
 #[tracing::instrument(skip(dev, data))]
 fn write_data<D: Read + Write>(dev: &mut D, start: u16, data: &[u8]) -> io::Result<()> {
+    if !data.is_empty() {
+        let last_offset = u16::try_from(data.len() - 1).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "write length exceeds u16 address space",
+            )
+        })?;
+        if start.checked_add(last_offset).is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "write range overflows u16 address space",
+            ));
+        }
+    }
     for (i, chunk) in data.chunks(MAX_DATA_CHUNK_LEN.into()).enumerate() {
-        let offset: u16 = MAX_DATA_CHUNK_LEN * u16::try_from(i).unwrap();
+        let offset = u16::try_from(i)
+            .ok()
+            .and_then(|idx| MAX_DATA_CHUNK_LEN.checked_mul(idx))
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "write offset overflows u16 address space",
+                )
+            })?;
+        let addr = start.checked_add(offset).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "write address overflows u16 address space",
+            )
+        })?;
         let mut message = [0; 32];
         message[0] = 0x13;
-        message[1..3].copy_from_slice(&(start + offset).to_be_bytes());
+        message[1..3].copy_from_slice(&addr.to_be_bytes());
         message[3] = chunk.len().try_into().unwrap();
         message[4..][..chunk.len()].copy_from_slice(chunk);
         tracing::trace!(?message, "write");
@@ -642,5 +682,17 @@ HID_NAME=PFU Limited HHKB-Hybrid
 
         let oversized = vec![b'a'; 17];
         assert!(read_bounded(io::Cursor::new(&oversized), 16).is_err());
+    }
+
+    #[test]
+    fn test_read_write_data_rejects_u16_overflow() {
+        let mut dev = MockDevice::new(vec![]);
+        let err = read_data(&mut dev, u16::MAX, 2).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(dev.written.is_empty());
+
+        let err = write_data(&mut dev, u16::MAX, &[1, 2]).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(dev.written.is_empty());
     }
 }
